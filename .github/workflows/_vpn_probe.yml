@@ -1,0 +1,80 @@
+name: VPN Probe (temp)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+    - name: Baseline (no VPN)
+      run: |
+        set +e
+        echo "=== baseline public ip ==="
+        curl -sS --max-time 20 https://ipinfo.io/json | head -c 400; echo
+        echo "=== baseline authserver flag ==="
+        curl -sSL --max-time 30 \
+          -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36" \
+          "https://epay.nju.edu.cn/epay/h5/nju/electric/index" -o /tmp/base.html \
+          -w "http=%{http_code} bytes=%{size_download}\n"
+        grep -oE 'is_userNameLogin = "[a-z]+"' /tmp/base.html || echo "flag: NOT FOUND"
+
+    - name: Install OpenVPN
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends openvpn
+        openvpn --version | head -2
+
+    - name: Connect (split tunnel, as downloaded)
+      run: |
+        set +e
+        echo "${{ secrets.OVPN_CONFIG_B64 }}" | base64 -d > /tmp/nju.ovpn
+        printf '%s\n%s\n' "${{ secrets.NJU_USERNAME }}" "${{ secrets.NJU_PASSWORD }}" > /tmp/auth.txt
+        chmod 600 /tmp/auth.txt
+        sed -i 's|^auth-user-pass[[:space:]]*$|auth-user-pass /tmp/auth.txt|' /tmp/nju.ovpn
+        grep -n "^auth-user-pass" /tmp/nju.ovpn
+
+        sudo openvpn --config /tmp/nju.ovpn --log /tmp/ovpn.log --daemon
+        for i in $(seq 1 30); do
+          sleep 2
+          if ip addr show tun0 >/dev/null 2>&1; then echo "tun0 up after ${i}x2s"; break; fi
+        done
+        echo "=== tun0 ==="
+        ip -4 addr show tun0 2>/dev/null | head -5 || echo "NO tun0"
+        echo "=== routes (sample) ==="
+        ip route | head -20
+        echo "=== openvpn log tail ==="
+        sudo tail -25 /tmp/ovpn.log
+        echo "=== authserver flag via tunnel ==="
+        curl -sSL --max-time 40 \
+          -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36" \
+          "https://epay.nju.edu.cn/epay/h5/nju/electric/index" -o /tmp/p2.html \
+          -w "http=%{http_code} bytes=%{size_download}\n"
+        grep -oE 'is_userNameLogin = "[a-z]+"' /tmp/p2.html || echo "flag: NOT FOUND"
+        echo "=== what ip does epay see? (via tunnel) ==="
+        curl -sS --max-time 20 https://ipinfo.io/json | head -c 300; echo
+        sudo pkill -f "openvpn --config" || true
+        sleep 2
+
+    - name: Connect (full tunnel retry)
+      run: |
+        set +e
+        cp /tmp/nju.ovpn /tmp/nju_full.ovpn
+        printf '\nredirect-gateway def1\n' >> /tmp/nju_full.ovpn
+        sudo openvpn --config /tmp/nju_full.ovpn --log /tmp/ovpn2.log --daemon
+        for i in $(seq 1 30); do
+          sleep 2
+          if ip addr show tun0 >/dev/null 2>&1; then echo "tun0 up after ${i}x2s"; break; fi
+        done
+        ip -4 addr show tun0 2>/dev/null | head -5 || echo "NO tun0"
+        echo "=== exit ip under full tunnel ==="
+        curl -sS --max-time 25 https://ipinfo.io/json | head -c 300; echo
+        echo "=== authserver flag under full tunnel ==="
+        curl -sSL --max-time 40 \
+          -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36" \
+          "https://epay.nju.edu.cn/epay/h5/nju/electric/index" -o /tmp/p3.html \
+          -w "http=%{http_code} bytes=%{size_download}\n"
+        grep -oE 'is_userNameLogin = "[a-z]+"' /tmp/p3.html || echo "flag: NOT FOUND"
+        sudo tail -15 /tmp/ovpn2.log
+        sudo pkill -f "openvpn --config" || true
