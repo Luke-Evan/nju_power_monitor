@@ -1595,6 +1595,17 @@ class NJUElectricMonitor:
             self.logger.warning(f"检测验证码错误提示时出错: {e}")
             return False
     
+    def _is_electric_page(self, url):
+        """判断当前 URL 是否真的是电费页（而不是登录页里 service 参数带着电费地址）"""
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(url or "")
+            host = (parsed.hostname or "").lower()
+            path = (parsed.path or "").lower()
+            return host.endswith("epay.nju.edu.cn") and "electric" in path
+        except Exception:
+            return False
+
     def wait_for_login_success(self):
         """等待登录成功"""
         try:
@@ -1602,8 +1613,7 @@ class NJUElectricMonitor:
             # 最多等待 15 秒，直到跳转到电费页面
             try:
                 WebDriverWait(self.driver, 15).until(
-                    lambda d: "epay.nju.edu.cn" in d.current_url.lower()
-                    and "electric" in d.current_url.lower()
+                    lambda d: self._is_electric_page(d.current_url)
                 )
             except Exception:
                 # 未在预期时间内跳转到电费页面，检查当前 URL
@@ -1613,7 +1623,17 @@ class NJUElectricMonitor:
                 # 仍然停留在统一认证登录页，视为登录失败
                 if "authserver.nju.edu.cn" in lower_url and "login" in lower_url:
                     self.logger.error(f"仍停留在统一认证登录页，当前 URL: {current_url}")
-                    # 如果有验证码错误提示，也一并记录，方便排查
+                    # 附带抓取页面上的错误提示，方便排查
+                    try:
+                        tip = self.driver.execute_script(
+                            "var e=document.getElementById('formErrorTip');"
+                            "return e ? (e.textContent||'').trim() : '';"
+                        )
+                        if tip:
+                            self.logger.error(f"登录页错误提示: {tip}")
+                    except Exception:
+                        pass
+                    # 如果有验证码错误提示，也一并记录
                     if self.has_captcha_error():
                         self.logger.error("登录失败可能由验证码错误导致")
                     return False
@@ -1625,7 +1645,7 @@ class NJUElectricMonitor:
             # 成功跳转到电费页面
             self.logger.info(f"检测到已跳转到电费页面: {self.driver.current_url}")
             return True
-                
+
         except Exception as e:
             self.logger.error(f"等待登录成功时出错: {e}")
             return False
