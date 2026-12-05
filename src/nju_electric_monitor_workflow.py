@@ -562,6 +562,9 @@ class NJUElectricMonitor:
             self.logger.info("开始填写登录表单...")
 
             panel_ready = self.ensure_account_login_panel()
+            if not panel_ready:
+                self.logger.warning("“账号登录”分栏不可用，尝试强制显示隐藏的密码表单...")
+                panel_ready = self._force_password_panel()
 
             if panel_ready:
                 try:
@@ -578,6 +581,34 @@ class NJUElectricMonitor:
 
         except Exception as e:
             self.logger.error(f"填写登录表单时出错: {e}")
+            return False
+
+    def _force_password_panel(self):
+        """兜底：账号密码分栏被服务端隐藏时，强制把隐藏的密码表单顶到前台。
+
+        统一认证对部分来源会渲染 is_userNameLogin = "false"，页面上不出现
+        “账号登录”入口（但 #pwdLoginDiv 里的表单其实还在 DOM 中）。
+        这里直接显示该分栏，再走正常填写/提交流程，由服务端决定是否接受。
+        """
+        try:
+            ok = self.driver.execute_script("""
+                var pwd = document.getElementById('pwdLoginDiv');
+                if (!pwd) { return false; }
+                var lv = document.getElementById('loginViewDiv');
+                if (lv) { lv.style.display = 'none'; }
+                pwd.style.display = 'block';
+                return true;
+            """)
+            if not ok:
+                return False
+            time.sleep(1)
+            if self._find_visible_by_id("password") is not None:
+                self.logger.info("已强制显示账号密码表单")
+                return True
+            self.logger.warning("强制显示后仍未找到可见的密码框")
+            return False
+        except Exception as e:
+            self.logger.warning(f"强制显示账号密码分栏失败: {e}")
             return False
 
     def _fill_login_credential_selenium(self):
