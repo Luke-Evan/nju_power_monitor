@@ -80,11 +80,60 @@ jobs:
         python -m pip cache purge || true
         df -h
 
+    - name: Connect campus OpenVPN
+      shell: bash
+      run: |
+        set -euo pipefail
+        # 统一认证对境外 IP 只提供短信验证码登录，先接学校 OpenVPN 取得校园出口
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends openvpn
+
+        echo "${{ secrets.OVPN_CONFIG_B64 }}" | base64 -d > /tmp/nju.ovpn
+        # auth-user-pass 需要两行凭据文件（不能有 CRLF / 尾随空格）
+        printf '%s\n%s\n' "${{ secrets.NJU_USERNAME }}" "${{ secrets.NJU_PASSWORD }}" > /tmp/nju-auth.txt
+        chmod 600 /tmp/nju-auth.txt
+        sed -i 's|^auth-user-pass[[:space:]]*$|auth-user-pass /tmp/nju-auth.txt|' /tmp/nju.ovpn
+
+        sudo openvpn --config /tmp/nju.ovpn --log /tmp/nju-ovpn.log --daemon
+        for i in $(seq 1 30); do
+          sleep 2
+          if ip addr show tun0 >/dev/null 2>&1; then break; fi
+        done
+        if ! ip addr show tun0 >/dev/null 2>&1; then
+          echo "::error::OpenVPN 未能建立 tun0"
+          sudo tail -40 /tmp/nju-ovpn.log || true
+          exit 1
+        fi
+        ip -4 addr show tun0 | head -3
+
+        # 校验：经校园出口后，统一认证应提供「账号登录」入口
+        curl -sSL --max-time 30 \
+          -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36" \
+          "https://epay.nju.edu.cn/epay/h5/nju/electric/index" -o /tmp/nju-probe.html || true
+        flag=$(grep -oE 'is_userNameLogin = "[a-z]+"' /tmp/nju-probe.html | head -1 || true)
+        echo "authserver: ${flag:-未取到}"
+        if echo "${flag:-}" | grep -q 'false'; then
+          echo "::error::经 VPN 仍然拿不到账号密码登录入口（策略可能又有变化）"
+          exit 1
+        fi
+
     - name: Run Auto Monitor (Linux)
       shell: bash
       run: |
         echo "Running Python wrapper"
         python3 src/run_workflow_wrapper.py
+    - name: Disconnect campus OpenVPN
+      if: always()
+      shell: bash
+      run: |
+        sudo pkill -f "openvpn --config" || true
+        sleep 1
+        if ip addr show tun0 >/dev/null 2>&1; then
+          echo "::warning::tun0 仍然存在"
+        else
+          echo "OpenVPN 已断开"
+        fi
+
 
     - name: Build stats.json for web frontend
       run: python3 src/stats.py
