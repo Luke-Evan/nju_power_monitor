@@ -465,44 +465,96 @@ class NJUElectricMonitor:
         该页面把“账号登录 / 验证码登录”两个表单渲染进 #loginViewDiv，
         #pwdLoginDiv / #phoneLoginDiv 只是隐藏模板。默认停在“验证码登录”时，
         页面上唯一的 #password 是模板里的隐藏节点，直接 send_keys 会抛
-        element not interactable。故以“是否存在可见的 #password”作为判定依据。
+        element not interactable。故以“是否存在可见的 #password”作为判定依据，
+        并反复重试切换（页面 JS 可能尚未就绪）。
         """
         if self._find_visible_by_id("password") is not None:
             return True
 
         self.logger.info("当前不在“账号登录”分栏，尝试切换...")
-
-        tab = None
-        try:
-            tabs = self.driver.find_elements(By.ID, "userNameLogin_a")
-            tab = tabs[0] if tabs else None
-        except Exception:
-            tab = None
-
-        if tab is not None:
-            try:
-                # 用 JS 点击，避免标签页被遮挡时原生点击失败
-                self.driver.execute_script("arguments[0].click();", tab)
-            except Exception as e:
-                self.logger.warning(f"点击“账号登录”标签页失败: {e}")
-        else:
-            # 标签页不存在时，直接调用页面自带的切换函数
-            try:
-                self.driver.execute_script(
-                    "if (typeof showTabHeadAndDiv === 'function') { showTabHeadAndDiv('userNameLogin', 1); }"
-                )
-            except Exception as e:
-                self.logger.warning(f"调用 showTabHeadAndDiv 失败: {e}")
-
-        deadline = time.time() + 15
+        deadline = time.time() + 30
         while time.time() < deadline:
-            if self._find_visible_by_id("password") is not None:
-                self.logger.info("已切换到“账号登录”分栏")
-                return True
-            time.sleep(0.5)
+            self._switch_to_account_login_tab()
+            # 给页面一点时间完成分栏切换/表单渲染
+            for _ in range(6):
+                if self._find_visible_by_id("password") is not None:
+                    self.logger.info("已切换到“账号登录”分栏")
+                    return True
+                time.sleep(0.5)
 
         self.logger.warning("等待“账号登录”分栏显示超时")
         return False
+
+    def _switch_to_account_login_tab(self):
+        """触发“账号登录”分栏切换：优先调用页面函数，其次点击标签页。"""
+        try:
+            js_ready = self.driver.execute_script("return typeof showTabHeadAndDiv === 'function';")
+        except Exception:
+            js_ready = False
+
+        if js_ready:
+            try:
+                ok = self.driver.execute_script(
+                    "try { showTabHeadAndDiv('userNameLogin', 1); return true; } "
+                    "catch (e) { return false; }"
+                )
+                if ok:
+                    return True
+            except Exception as e:
+                self.logger.warning(f"调用 showTabHeadAndDiv 失败: {e}")
+
+        try:
+            tabs = self.driver.find_elements(By.ID, "userNameLogin_a")
+            if tabs:
+                self.driver.execute_script("arguments[0].click();", tabs[0])
+                return True
+        except Exception as e:
+            self.logger.warning(f"点击“账号登录”标签页失败: {e}")
+        return False
+
+    def dump_login_diagnostics(self):
+        """把登录页关键状态和源码写入 logs/，随 artifact 上传，便于排查"""
+        try:
+            import json as _json
+            diag_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "logs")
+            os.makedirs(diag_dir, exist_ok=True)
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            info = self.driver.execute_script("""
+                var pick = function (sel) {
+                    return Array.prototype.map.call(document.querySelectorAll(sel), function (e) {
+                        var p = e, chain = [];
+                        while (p && p !== document.body) { if (p.id) { chain.push('#' + p.id); } p = p.parentElement; }
+                        return { chain: chain.slice(0, 4).join('<'), visible: e.offsetParent !== null };
+                    });
+                };
+                var lv = document.getElementById('loginViewDiv');
+                return {
+                    url: location.href,
+                    title: document.title,
+                    password: pick('input#password'),
+                    username: pick('input#username'),
+                    submits: pick('#login_submit'),
+                    tabs: ['userNameLogin_a', 'dynamicLogin_a'].map(function (id) {
+                        var e = document.getElementById(id);
+                        if (!e) { return { id: id, missing: true }; }
+                        return { id: id, visible: e.offsetParent !== null, text: (e.textContent || '').trim() };
+                    }),
+                    hasSwitchFn: typeof showTabHeadAndDiv === 'function',
+                    isUserNameLogin: (typeof is_userNameLogin !== 'undefined') ? String(is_userNameLogin) : 'undef',
+                    isDynamicLogin: (typeof is_dynamicLogin !== 'undefined') ? String(is_dynamicLogin) : 'undef',
+                    loginViewText: lv ? (lv.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200) : 'missing'
+                };
+            """)
+            json_path = os.path.join(diag_dir, f"login_diag_{ts}.json")
+            html_path = os.path.join(diag_dir, f"login_diag_{ts}.html")
+            with open(json_path, "w", encoding="utf-8") as f:
+                _json.dump(info, f, ensure_ascii=False, indent=2)
+            with open(html_path, "w", encoding="utf-8", errors="replace") as f:
+                f.write(self.driver.page_source)
+            self.logger.error(f"登录页诊断已保存: logs/login_diag_{ts}.json / .html")
+            self.logger.error("诊断摘要: " + _json.dumps(info, ensure_ascii=False)[:900])
+        except Exception as e:
+            self.logger.warning(f"保存登录页诊断信息失败: {e}")
     
     def fill_login_form(self):
         """填写登录表单（账号 + 密码）"""
@@ -518,7 +570,11 @@ class NJUElectricMonitor:
                 except Exception as e:
                     self.logger.warning(f"常规方式填写登录表单失败: {e}，改用 JS 赋值重试")
 
-            return self._fill_login_credential_js()
+            if self._fill_login_credential_js():
+                return True
+
+            self.dump_login_diagnostics()
+            return False
 
         except Exception as e:
             self.logger.error(f"填写登录表单时出错: {e}")
