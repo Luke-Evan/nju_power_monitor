@@ -426,68 +426,172 @@ class NJUElectricMonitor:
                 return
     
     def wait_for_login_form(self):
-        """等待登录表单加载"""
+        """等待登录表单加载，并确保停在“账号登录”分栏"""
         try:
             self.logger.info("等待登录表单加载...")
-            # 等待用户名输入框出现
-            username_input = self.wait.until(
-                EC.presence_of_element_located((By.ID, "username"))
-            )
+            # 统一认证页把登录拆成“账号登录 / 验证码登录”等分栏，各分栏里
+            # #username 等 id 重复，这里只认当前可见的那一个。
+            self.wait.until(lambda d: self._find_visible_by_id("username") is not None)
             self.logger.info("登录表单已加载")
+            self.ensure_account_login_panel()
             return True
         except TimeoutException:
             self.logger.warning("登录表单加载超时")
             return False
+
+    def _is_displayed(self, element):
+        """is_displayed 的安全封装（元素失效时返回 False 而不是抛异常）"""
+        try:
+            return element.is_displayed()
+        except Exception:
+            return False
+
+    def _find_visible_elements(self, by, value):
+        """返回匹配选择器、且当前可见可用的元素列表"""
+        try:
+            elements = self.driver.find_elements(by, value)
+        except Exception:
+            return []
+        return [el for el in elements if self._is_displayed(el) and el.is_enabled()]
+
+    def _find_visible_by_id(self, element_id):
+        """同一个 id 在页面上可能有多份（不同登录分栏各一份），只返回可见的那一个"""
+        elements = self._find_visible_elements(By.ID, element_id)
+        return elements[0] if elements else None
+
+    def ensure_account_login_panel(self):
+        """确保统一认证页面停在“账号登录”（用户名 + 密码）分栏。
+
+        该页面把“账号登录 / 验证码登录”两个表单渲染进 #loginViewDiv，
+        #pwdLoginDiv / #phoneLoginDiv 只是隐藏模板。默认停在“验证码登录”时，
+        页面上唯一的 #password 是模板里的隐藏节点，直接 send_keys 会抛
+        element not interactable。故以“是否存在可见的 #password”作为判定依据。
+        """
+        if self._find_visible_by_id("password") is not None:
+            return True
+
+        self.logger.info("当前不在“账号登录”分栏，尝试切换...")
+
+        tab = None
+        try:
+            tabs = self.driver.find_elements(By.ID, "userNameLogin_a")
+            tab = tabs[0] if tabs else None
+        except Exception:
+            tab = None
+
+        if tab is not None:
+            try:
+                # 用 JS 点击，避免标签页被遮挡时原生点击失败
+                self.driver.execute_script("arguments[0].click();", tab)
+            except Exception as e:
+                self.logger.warning(f"点击“账号登录”标签页失败: {e}")
+        else:
+            # 标签页不存在时，直接调用页面自带的切换函数
+            try:
+                self.driver.execute_script(
+                    "if (typeof showTabHeadAndDiv === 'function') { showTabHeadAndDiv('userNameLogin', 1); }"
+                )
+            except Exception as e:
+                self.logger.warning(f"调用 showTabHeadAndDiv 失败: {e}")
+
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if self._find_visible_by_id("password") is not None:
+                self.logger.info("已切换到“账号登录”分栏")
+                return True
+            time.sleep(0.5)
+
+        self.logger.warning("等待“账号登录”分栏显示超时")
+        return False
     
     def fill_login_form(self):
-        """填写登录表单"""
+        """填写登录表单（账号 + 密码）"""
         try:
             self.logger.info("开始填写登录表单...")
-            
-            # 填写用户名 - 使用精确的ID选择器
-            try:
-                username_input = self.driver.find_element(By.ID, "username")
-                username_input.clear()
-                username_input.send_keys(self.username)
-                self.logger.info("用户名填写完成")
-            except NoSuchElementException:
-                self.logger.error("未找到用户名输入框")
-                return False
-            
-            # 填写密码 - 使用精确的ID选择器
-            try:
-                password_input = self.driver.find_element(By.ID, "password")
-                password_input.clear()
-                password_input.send_keys(self.password)
-                self.logger.info("密码填写完成")
-            except NoSuchElementException:
-                self.logger.error("未找到密码输入框")
-                return False
-            
-            return True
-            
+
+            panel_ready = self.ensure_account_login_panel()
+
+            if panel_ready:
+                try:
+                    self._fill_login_credential_selenium()
+                    return True
+                except Exception as e:
+                    self.logger.warning(f"常规方式填写登录表单失败: {e}，改用 JS 赋值重试")
+
+            return self._fill_login_credential_js()
+
         except Exception as e:
             self.logger.error(f"填写登录表单时出错: {e}")
             return False
+
+    def _fill_login_credential_selenium(self):
+        """用 Selenium 依次填写账号、密码（要求“账号登录”分栏已可见）"""
+        username_input = self._find_visible_by_id("username")
+        if username_input is None:
+            raise NoSuchElementException("未找到可见的用户名输入框")
+        username_input.clear()
+        username_input.send_keys(self.username)
+        self.logger.info("用户名填写完成")
+
+        password_input = self._find_visible_by_id("password")
+        if password_input is None:
+            raise NoSuchElementException("未找到可见的密码输入框")
+        password_input.clear()
+        password_input.send_keys(self.password)
+        self.logger.info("密码填写完成")
+        return True
+
+    def _fill_login_credential_js(self):
+        """直接给“账号登录”分栏里可见的输入框赋值，绕开 element not interactable"""
+        try:
+            filled = self.driver.execute_script(
+                """
+                var pickVisible = function (sel) {
+                    var list = document.querySelectorAll(sel);
+                    for (var i = 0; i < list.length; i++) {
+                        if (list[i].offsetParent !== null) { return list[i]; }
+                    }
+                    return null;
+                };
+                var user = pickVisible('input#username');
+                var pwd = pickVisible('input#password');
+                if (!user || !pwd) { return false; }
+                var setVal = function (el, val) {
+                    el.focus();
+                    el.value = val;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                };
+                setVal(user, arguments[0]);
+                setVal(pwd, arguments[1]);
+                return true;
+                """,
+                self.username,
+                self.password,
+            )
+            if not filled:
+                self.logger.error("JS 填写登录表单失败：未找到可见的账号/密码输入框")
+                return False
+            self.logger.info("用户名填写完成（JS 赋值）")
+            self.logger.info("密码填写完成（JS 赋值）")
+            return True
+        except Exception as e:
+            self.logger.error(f"JS 填写登录表单出错: {e}")
+            return False
     
     def capture_captcha_image(self):
-        """捕获验证码图片（直接截取页面元素）"""
+        """捕获验证码图片（直接截取页面元素，只取当前可见的那一份）"""
         try:
             self.logger.info("查找验证码图片...")
-            try:
-                captcha_elem = self.driver.find_element(By.ID, "captchaImg")
-                if captcha_elem.is_displayed():
-                    self.logger.info("找到验证码图片，开始截图...")
-                    img_bytes = captcha_elem.screenshot_as_png
-                    img = Image.open(io.BytesIO(img_bytes))
-                    self.logger.info("验证码图片截取成功")
-                    return captcha_elem, img
-                else:
-                    self.logger.warning("验证码图片不可见")
-                    return None, None
-            except NoSuchElementException:
-                self.logger.warning("未找到验证码图片")
+            captcha_elem = self._find_visible_by_id("captchaImg")
+            if captcha_elem is None:
+                self.logger.warning("未找到可见的验证码图片")
                 return None, None
+            self.logger.info("找到验证码图片，开始截图...")
+            img_bytes = captcha_elem.screenshot_as_png
+            img = Image.open(io.BytesIO(img_bytes))
+            self.logger.info("验证码图片截取成功")
+            return captcha_elem, img
         except Exception as e:
             self.logger.error(f"捕获验证码图片时出错: {e}")
             return None, None
@@ -629,11 +733,8 @@ class NJUElectricMonitor:
         return alternative_images
 
     def get_captcha_element(self):
-        """返回验证码的 WebElement（如果存在），否则返回 None"""
-        try:
-            return self.driver.find_element(By.ID, "captchaImg")
-        except Exception:
-            return None
+        """返回当前可见的验证码 WebElement（如果存在），否则返回 None"""
+        return self._find_visible_by_id("captchaImg")
 
     def wait_for_captcha_refresh(self, prev_elem, timeout=8):
         """等待验证码元素刷新：优先等待 prev_elem 变为 stale，否则等待 src 属性变化。"""
@@ -762,32 +863,20 @@ class NJUElectricMonitor:
         检测当前页面的验证方式类型。
         返回: 'captcha' (传统验证码), 'slider' (滑块验证), 'none' (无需验证)
         """
-        # 1. 检查是否有传统验证码图片
-        try:
-            captcha_elem = self.driver.find_element(By.ID, "captchaImg")
-            if captcha_elem.is_displayed():
-                self.logger.info("检测到传统验证码（captchaImg）")
-                return 'captcha'
-        except NoSuchElementException:
-            pass
+        # 1. 检查是否有传统验证码图片（页面上可能有多份，只认可见的那一份）
+        if self._find_visible_by_id("captchaImg") is not None:
+            self.logger.info("检测到传统验证码（captchaImg）")
+            return 'captcha'
 
         # 2. 检查是否有滑块验证
-        try:
-            slider_div = self.driver.find_element(By.ID, "sliderDiv")
-            if slider_div.is_displayed():
-                self.logger.info("检测到滑块验证（sliderDiv）")
-                return 'slider'
-        except NoSuchElementException:
-            pass
+        if self._find_visible_by_id("sliderDiv") is not None:
+            self.logger.info("检测到滑块验证（sliderDiv）")
+            return 'slider'
 
         # 3. 检查是否有滑块容器（点击登录后才出现的滑块）
-        try:
-            slider_container = self.driver.find_element(By.CSS_SELECTOR, ".sliderContainer")
-            if slider_container.is_displayed():
-                self.logger.info("检测到滑块验证容器（sliderContainer）")
-                return 'slider'
-        except NoSuchElementException:
-            pass
+        if self._find_visible_elements(By.CSS_SELECTOR, ".sliderContainer"):
+            self.logger.info("检测到滑块验证容器（sliderContainer）")
+            return 'slider'
 
         self.logger.info("未检测到任何验证方式")
         return 'none'
@@ -1297,38 +1386,40 @@ class NJUElectricMonitor:
             self.logger.info("查找并点击登录按钮...")
             login_button = None
 
-            # 1) 优先按 id 查找（兼容 <a id="login_submit">）
-            try:
-                btn = self.driver.find_element(By.ID, "login_submit")
-                if btn.is_displayed() and btn.is_enabled():
-                    login_button = btn
-                    self.logger.info("通过 ID=login_submit 找到登录按钮")
-            except NoSuchElementException:
-                pass
+            # 1) 优先按 id 查找（页面上可能有多个 #login_submit，只取可见的那个）
+            visible_submits = self._find_visible_elements(By.ID, "login_submit")
+            if visible_submits:
+                login_button = visible_submits[0]
+                self.logger.info("通过 ID=login_submit 找到登录按钮")
 
-            # 2) 若未找到，再按你提供的 XPath 规则查找第一个匹配的 <a>
+            # 2) 若未找到，再按你提供的 XPath 规则查找
             if login_button is None:
                 try:
-                    btns = self.driver.find_elements(By.XPATH, "(//a[@id='login_submit'])[1]")
+                    btns = self._find_visible_elements(By.XPATH, "//a[@id='login_submit']")
                     if btns:
-                        btn = btns[0]
-                        if btn.is_displayed() and btn.is_enabled():
-                            login_button = btn
-                            self.logger.info("通过 XPath (//a[@id='login_submit'])[1] 找到登录按钮")
+                        login_button = btns[0]
+                        self.logger.info("通过 XPath (//a[@id='login_submit'])[1] 找到登录按钮")
                 except Exception as e:
                     self.logger.warning(f"通过 XPath 查找登录按钮出错: {e}")
 
             # 3) 仍未找到则回退到旧的 CSS 选择器
             if login_button is None:
-                try:
-                    btn = self.driver.find_element(By.CSS_SELECTOR, "button.auth_login_btn.primary.full_width")
-                    if btn.is_displayed() and btn.is_enabled():
-                        login_button = btn
-                        self.logger.info("通过旧 CSS 选择器找到登录按钮")
-                except NoSuchElementException:
-                    pass
+                btns = self._find_visible_elements(By.CSS_SELECTOR, "button.auth_login_btn.primary.full_width")
+                if btns:
+                    login_button = btns[0]
+                    self.logger.info("通过旧 CSS 选择器找到登录按钮")
 
+            # 4) 兜底：分栏被隐藏时直接 JS 点击“账号登录”分栏内的按钮
             if login_button is None:
+                clicked = self.driver.execute_script(
+                    "var b = document.querySelector('#pwdLoginDiv #login_submit') "
+                    "|| document.querySelector('#login_submit'); "
+                    "if (!b) { return false; } b.click(); return true;"
+                )
+                if clicked:
+                    self.logger.info("已通过 JS 点击登录按钮")
+                    time.sleep(5)  # 等待登录处理
+                    return True
                 self.logger.error("未找到登录按钮（ID/XPath/CSS 均未命中）")
                 return False
 
@@ -1338,9 +1429,16 @@ class NJUElectricMonitor:
                 time.sleep(5)  # 等待登录处理
                 return True
             except Exception as e:
-                self.logger.error(f"点击登录按钮时发生异常: {e}")
-                return False
-            
+                # 元素被遮挡时退回 JS 点击
+                try:
+                    self.driver.execute_script("arguments[0].click();", login_button)
+                    self.logger.info("已点击登录按钮（JS 点击）")
+                    time.sleep(5)
+                    return True
+                except Exception as e2:
+                    self.logger.error(f"点击登录按钮时发生异常: {e2}")
+                    return False
+
         except Exception as e:
             self.logger.error(f"点击登录按钮时出错: {e}")
             return False
