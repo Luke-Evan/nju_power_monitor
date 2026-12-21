@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-21T01:41:27.898626+08:00",
+  "generated_at": "2026-12-22T05:27:14.590598+08:00",
   "room_default": {
     "room": "",
     "campus": "",
@@ -10,15 +10,15 @@
     "high": 10.0,
     "critical": 5.0
   },
-  "current_balance": 794.87,
-  "min_balance": 794.87,
+  "current_balance": 775.05,
+  "min_balance": 775.05,
   "stats": {
-    "avg_daily_7d": 20.081429,
-    "week_consumption": 140.57,
-    "days_remaining": 39,
-    "depletion_date": "2027-01-29",
-    "today_consumption": 29.13,
-    "wow_change_pct": 70.843461
+    "avg_daily_7d": 20.664286,
+    "week_consumption": 144.65,
+    "days_remaining": 37,
+    "depletion_date": "2027-01-28",
+    "today_consumption": 19.82,
+    "wow_change_pct": 54.987678
   },
   "daily": [
     {
@@ -610,6 +610,11 @@
       "date": "2026-12-21",
       "end_balance": 794.87,
       "consumption": 29.13
+    },
+    {
+      "date": "2026-12-22",
+      "end_balance": 775.05,
+      "consumption": 19.82
     }
   ],
   "recharge": [
@@ -1230,6 +1235,11 @@
       "time": "2026-12-21T01:41:26.243902",
       "num": 794.87,
       "consumption": 29.13
+    },
+    {
+      "time": "2026-12-22T05:27:12.925540",
+      "num": 775.05,
+      "consumption": 19.82
     }
   ]
 }
