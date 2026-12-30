@@ -9,6 +9,7 @@
 """
 import csv
 import json
+import math
 import os
 import shutil
 import sys
@@ -62,6 +63,13 @@ def parse_records(csv_path):
                 try:
                     t = datetime.fromisoformat((row.get("time") or "").strip())
                     num = float(row.get("num"))
+                    if not math.isfinite(num):
+                        continue
+                    # 带时区的时间统一换算到北京时间并去掉 tzinfo，
+                    # 避免与无时区行混排时 sort 比较崩溃、日期归属错位；
+                    # 换算溢出等坏行只跳过本行，不截断后面的有效记录
+                    if t.tzinfo is not None:
+                        t = t.astimezone(BJT).replace(tzinfo=None)
                 except Exception:
                     continue
                 records.append((t, num))
@@ -103,17 +111,28 @@ def build_stats(records, thresholds, room_default=None):
     for i in range(1, len(series)):
         d_prev, e_prev = series[i - 1]
         d, e = series[i]
-        consumption[d] = max(0.0, e_prev - e) if (d - d_prev).days == 1 else None
+        diff = e_prev - e
+        consumption[d] = max(0.0, diff) if (d - d_prev).days == 1 and math.isfinite(diff) else None
 
     today = datetime.now(BJT).date()
+    # 窗口锚定到最后一条数据的日期：当天还没采集/采集中断时，
+    # 不让空的今天把近 7 日窗口整体推走、把日均稀释成 0
+    # 未来日期的坏记录不把窗口推到未来、排空正常数据
+    end_day = min(series[-1][0], today)
 
-    def window_sum(end_day, days):
-        return sum((consumption.get(end_day - timedelta(days=i)) or 0.0) for i in range(days))
+    def window_stats(window_end, days):
+        known = [
+            consumption[window_end - timedelta(days=i)]
+            for i in range(days)
+            if consumption.get(window_end - timedelta(days=i)) is not None
+        ]
+        total = sum(known)
+        # 日均按窗口内实际有消耗数据的天数算：新部署只有两三天数据、
+        # 或中间有缺口时，除以 7 会把日均压低数倍、预计可用天数虚高
+        return total, (total / len(known) if known else 0.0)
 
-    week_sum = window_sum(today, 7)
-    avg7 = week_sum / 7.0
-    prev_sum = window_sum(today - timedelta(days=7), 7)
-    avg_prev7 = prev_sum / 7.0
+    week_sum, avg7 = window_stats(end_day, 7)
+    _, avg_prev7 = window_stats(end_day - timedelta(days=7), 7)
 
     current_balance = records[-1][1]
     today_consumption = consumption.get(series[-1][0]) if series else None
